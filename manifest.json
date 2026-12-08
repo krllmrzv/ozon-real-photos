@@ -1,0 +1,8 @@
+{
+ "manifest_version":3,"name":"Ozon — глазами покупателей","version":"1.0.0",
+ "description":"Фото из самых полезных отзывов в поиске Ozon. Нажмите значок для возврата обложек.",
+ "permissions":["storage"],
+ "action":{"default_title":"Фото покупателей • включить или выключить"},
+ "background":{"service_worker":"switch.js"},
+ "content_scripts":[{"matches":["https://www.ozon.ru/*","https://ozon.ru/*"],"js":["photos.js"]}]
+}
