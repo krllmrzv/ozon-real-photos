@@ -1,108 +1,215 @@
-(()=>{
-let on=false, busy=false, pause=0, timer, clock=0;
-const jobs=new Map(), targets=new Map();
-const css=document.createElement('style');
-css.textContent='img[data-buyer-cover]{content:var(--buyer-photo)!important;object-fit:contain!important;background:#f5f6fa!important}';
-document.head.append(css);
-function reset(img){
- img.removeAttribute('data-buyer-cover');
- img.style.removeProperty('--buyer-photo');
- targets.delete(img);
-}
-function paint(j){
- if(!j.ready)return;
- for(const img of j.visible){
-  if(targets.get(img)!==j||!img.isConnected)continue;
-  img.style.setProperty('--buyer-photo','url("'+j.ready.url+'")');
-  img.dataset.buyerCover=String(j.ready.votes);
- }
-}
-function show(j,best){
- const test=new Image();
- test.onload=()=>{if(j.best===best){j.ready=best;paint(j)}};
- test.src=best.url;
-}
-function photo(p){
- try{
- const u=new URL(typeof p==='string'?p:p.url||p.previewUrl||p.image);
- if(u.protocol==='https:'&&/(^|\.)(ozone|ozon)\.ru$/.test(u.hostname)&&!u.href.includes('"'))return u.href;
- }catch{}
-}
-function parse(data,j){
- let next=data.nextPage, rows;
- for(const [key,value] of Object.entries(data.widgetStates||{})){
-  if(!/^(webListReviews|paginator)/i.test(key))continue;
-  const w=typeof value==='string'?JSON.parse(value):value;
-  if(w.nextPage)next=w.nextPage;
-  if(Array.isArray(w.reviews))rows=w.reviews;
- }
- if(!rows)throw Error('Нет списка отзывов');
- for(const r of rows){
-  if(r.itemId&&String(r.itemId)!==j.id)continue;
-  const votes=Number(r.usefulness?.useful??r.likesCount??r.likes??0);
-  if(!Number.isFinite(votes)||votes<=(j.best?.votes??-1))continue;
-  const url=(r.content?.photos||r.photos||[]).map(photo).find(Boolean);
-  if(url)j.best={votes,url};
- }
- if(!next||!rows.length)return null;
- const u=new URL(next,location.origin);
- if(u.origin!==location.origin||!u.pathname.startsWith('/product/')||!u.pathname.includes(j.id))return null;
- return u.pathname+u.search;
-}
-async function pump(){
- if(busy||!on)return;
- clearTimeout(timer);
- if(Date.now()<pause){timer=setTimeout(pump,pause-Date.now());return}
- const j=[...jobs.values()].filter(x=>x.next&&x.visible.size).sort((a,b)=>a.turn-b.turn)[0];
- if(!j)return;
- busy=true;j.turn=++clock;
- try{
-  const path=j.next;
-  const res=await fetch('/api/entrypoint-api.bx/page/json/v2?url='+encodeURIComponent(path),{signal:AbortSignal.timeout(12000)});
-  if([403,429].includes(res.status)){pause=Date.now()+90000;throw Error(res.status)}
-  if(!res.ok)throw Error(res.status);
-  if(!res.headers.get('content-type')?.includes('json')){pause=Date.now()+90000;throw Error('Проверка Ozon')}
-  const prev=j.best;
-  const next=parse(await res.json(),j);
-  j.seen.add(path);
-  j.next=j.seen.has(next)?null:next;
-  if(prev!==j.best)show(j,j.best);
- }catch(e){
-  console.debug('Фото Ozon',j.id,e.message);
-  if(++j.errors>=2)j.next=null;
- }finally{busy=false;pause=Math.max(pause,Date.now()+650);timer=setTimeout(pump,pause-Date.now())}
-}
-const io=new IntersectionObserver(entries=>{
- for(const e of entries){
-  const j=targets.get(e.target);if(!j)continue;
-  if(e.isIntersecting){j.visible.add(e.target);paint(j)}
-  else j.visible.delete(e.target);
- }
- pump();
-});
-function scan(){
- const found=new Map();
- if(on&&/^\/search(\/|$)/.test(location.pathname)){
- for(const a of document.querySelectorAll('a[href*="/product/"]')){
-  const path=new URL(a.href).pathname;
-  const id=path.match(/^\/product\/(?:[^/]+-)?(\d+)\/?$/)?.[1];
-  if(!id)continue;
-  for(const img of a.querySelectorAll('img')){
-   if(img.width<85||img.height<85)continue;
-   if(!jobs.has(id))jobs.set(id,{id,visible:new Set(),turn:0,errors:0,seen:new Set(),next:path.replace(/\/?$/,'/')+'reviews/'});
-   found.set(img,jobs.get(id));
+(() => {
+  const jobs = new Map();
+  const targets = new Map();
+  const cache = new Map();
+  const prefix = 'buyerPhoto:';
+  const day = 86400000;
+  let enabled = false;
+  let running = false;
+  let wakeTimer;
+  let nextRequest = 0;
+  let sequence = 0;
+
+  function photoUrl(value) {
+    try {
+      const url = new URL(value);
+      if (url.protocol === 'https:' && /(^|\.)(ozone|ozon)\.ru$/.test(url.hostname)) return url.href;
+    } catch {}
   }
- }
- }
- for(const [img,j] of targets)if(found.get(img)!==j){io.unobserve(img);j.visible.delete(img);reset(img)}
- for(const [img,j] of found)if(!targets.has(img)){targets.set(img,j);io.observe(img)}
- if(jobs.size>300){const live=new Set(found.values());for(const [id,j] of jobs)if(!live.has(j))jobs.delete(id)}
-}
-let scheduled=false;
-function schedule(){if(!scheduled){scheduled=true;setTimeout(()=>{scheduled=false;scan()},180)}}
-new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['href','src']});
-document.addEventListener('load',schedule,true);
-window.addEventListener('popstate',schedule);
-chrome.storage.onChanged.addListener(c=>{if(c.on){on=c.on.newValue;scan()}});
-chrome.storage.local.get({on:true}).then(s=>{on=s.on;scan()});
+
+  function productId(path) {
+    return path.match(/^\/product\/(?:[^/]+-)?(\d+)(?:\/|$)/)?.[1];
+  }
+
+  function paint(job) {
+    if (!job.ready) return;
+    for (const img of job.visible) {
+      img.style.setProperty('--buyer-photo', 'url("' + job.ready.url + '")');
+      img.dataset.buyerCover = String(job.ready.votes);
+    }
+  }
+
+  function display(job, candidate) {
+    const image = new Image();
+    image.onload = () => {
+      if (job.best !== candidate) return;
+      job.ready = candidate;
+      paint(job);
+      const entry = { ...candidate, time: Date.now(), complete: !job.next };
+      cache.set(job.id, entry);
+      chrome.storage.local.set({ [prefix + job.id]: entry }).catch(() => {});
+    };
+    image.onerror = () => {
+      if (job.best !== candidate) return;
+      job.best = job.ready;
+      if (job.fromCache) {
+        job.fromCache = false;
+        job.next = job.start;
+        cache.delete(job.id);
+        chrome.storage.local.remove(prefix + job.id).catch(() => {});
+        pump();
+      }
+    };
+    image.src = candidate.url;
+  }
+
+  function parse(data, job) {
+    let rows;
+    let next = data.nextPage;
+    for (const [key, value] of Object.entries(data.widgetStates || {})) {
+      if (!/review|paginator/i.test(key)) continue;
+      let widget;
+      try { widget = typeof value === 'string' ? JSON.parse(value) : value; } catch { continue; }
+      if (!widget) continue;
+      if (Array.isArray(widget.reviews)) rows = widget.reviews;
+      next ||= widget.nextPage;
+    }
+    if (!rows) throw Error('Missing review list');
+    let best = job.best;
+    for (const row of rows) {
+      if (row.itemId && String(row.itemId) !== job.id) continue;
+      const votes = Number(row.usefulness?.useful ?? row.likesCount ?? row.likes ?? 0);
+      if (!Number.isFinite(votes) || votes <= (best?.votes ?? -1)) continue;
+      const photos = row.content?.photos ?? row.photos;
+      if (!Array.isArray(photos)) continue;
+      for (const photo of photos) {
+        const url = photoUrl(typeof photo === 'string' ? photo : photo?.url || photo?.previewUrl || photo?.image);
+        if (url) { best = { votes, url }; break; }
+      }
+    }
+    const following = next && new URL(next, new URL(job.next, location.origin));
+    job.seen.add(job.next);
+    const path = following && following.pathname + following.search;
+    job.next = rows.length && following?.origin === location.origin &&
+      productId(following.pathname) === job.id && !job.seen.has(path) ? path : null;
+    if (best && best !== job.best) {
+      job.best = best;
+      display(job, best);
+    } else if (!job.next && best && job.ready === best) {
+      const entry = { ...best, time: Date.now(), complete: true };
+      cache.set(job.id, entry);
+      chrome.storage.local.set({ [prefix + job.id]: entry }).catch(() => {});
+    }
+  }
+
+  async function pump() {
+    if (running || !enabled) return;
+    clearTimeout(wakeTimer);
+    const jobsInView = [...jobs.values()].filter(job => job.next && job.visible.size);
+    if (!jobsInView.length) return;
+    const earliest = Math.max(nextRequest, Math.min(...jobsInView.map(job => job.retryAt)));
+    if (earliest > Date.now()) {
+      wakeTimer = setTimeout(pump, earliest - Date.now());
+      return;
+    }
+    const job = jobsInView.filter(job => job.retryAt <= Date.now()).sort((a,b) => a.turn - b.turn)[0];
+    running = true;
+    job.turn = ++sequence;
+    try {
+      const response = await fetch('/api/entrypoint-api.bx/page/json/v2?url=' + encodeURIComponent(job.next),
+        {signal: AbortSignal.timeout(10000)});
+      if ([403, 429].includes(response.status) || (response.ok && response.headers.get('content-type')?.includes('text/html'))) {
+        nextRequest = Date.now() + Math.max(90000, (Number(response.headers.get('Retry-After')) || 0) * 1000);
+        return;
+      }
+      if (!response.ok) throw Error(String(response.status));
+      parse(await response.json(), job);
+      job.errors = 0;
+    } catch (error) {
+      job.retryAt = Date.now() + Math.min(60000, 1500 * 2 ** Math.min(job.errors++, 5));
+      console.debug('Ozon Real Photos', job.id, error.message);
+    } finally {
+      running = false;
+      nextRequest = Math.max(nextRequest, Date.now() + 220);
+      pump();
+    }
+  }
+
+  const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const job = targets.get(entry.target);
+      if (!job) continue;
+      if (entry.isIntersecting) {
+        job.visible.add(entry.target);
+        if (!job.triedCache) {
+          job.triedCache = true;
+          const cached = cache.get(job.id);
+          if (cached && cached.time > Date.now() - day) {
+            job.fromCache = true;
+            job.best = cached;
+            if (cached.complete) job.next = null;
+            display(job, cached);
+          }
+        }
+        paint(job);
+      } else job.visible.delete(entry.target);
+    }
+    pump();
+  }, {rootMargin: '160px 0px'});
+
+  function scan() {
+    const found = new Map();
+    if (enabled && /^\/(search|category)(\/|$)/.test(location.pathname)) {
+      for (const link of document.querySelectorAll('a[href*="/product/"]')) {
+        const id = productId(link.pathname);
+        if (!id || link.origin !== location.origin) continue;
+        let scope = link;
+        // Some cards have a separate overlay link and a sibling picture.
+        if (!link.querySelector('img')) {
+          scope = link.closest('[data-index], article, [data-product-id]');
+          if (!scope || [...scope.querySelectorAll('a[href*="/product/"]')].some(a => productId(a.pathname) !== id)) continue;
+        }
+        for (const img of scope.querySelectorAll('img')) {
+          if (img.width < 85 || img.height < 85) continue;
+          if (!jobs.has(id)) {
+            const start = link.pathname.split('/').slice(0,3).join('/') + '/reviews/?reviewsVariantMode=1';
+            jobs.set(id, {id, start, next:start, turn:0, retryAt:0, errors:0, visible:new Set(), seen:new Set()});
+          }
+          found.set(img, jobs.get(id));
+        }
+      }
+    }
+    for (const [img, job] of targets) {
+      if (found.get(img) === job) continue;
+      observer.unobserve(img);
+      job.visible.delete(img);
+      img.removeAttribute('data-buyer-cover');
+      img.style.removeProperty('--buyer-photo');
+      targets.delete(img);
+    }
+    for (const [img, job] of found) {
+      if (targets.has(img)) continue;
+      targets.set(img, job);
+      observer.observe(img);
+    }
+    if (jobs.size > 300) {
+      const live = new Set(found.values());
+      for (const [id, job] of jobs) if (!live.has(job)) jobs.delete(id);
+    }
+  }
+
+  let scheduled = false;
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    setTimeout(() => {scheduled = false; scan();}, 55);
+  }
+  new MutationObserver(schedule).observe(document.body, {childList:true, subtree:true, attributes:true, attributeFilter:['href','src','srcset']});
+  document.addEventListener('load', schedule, true);
+  window.addEventListener('resize', schedule);
+  window.addEventListener('popstate', schedule);
+  chrome.storage.onChanged.addListener(changes => {
+    if (changes.on) { enabled = changes.on.newValue; scan(); }
+  });
+  chrome.storage.local.get(null).then(settings => {
+    const expired = [];
+    for (const [key, entry] of Object.entries(settings)) {
+      if (!key.startsWith(prefix)) continue;
+      if (entry?.time > Date.now() - day && photoUrl(entry.url)) cache.set(key.slice(prefix.length), entry);
+      else expired.push(key);
+    }
+    if (expired.length) chrome.storage.local.remove(expired).catch(() => {});
+    enabled = settings.on ?? true;
+    scan();
+  });
 })();

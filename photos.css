@@ -1,0 +1,1 @@
+img[data-buyer-cover] { content: var(--buyer-photo) !important; object-fit: contain !important; background: #f5f6fa !important; }
